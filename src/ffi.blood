@@ -1,0 +1,78 @@
+namespace cu.ffi
+
+pub shareable extern service CuNative {
+    fn cu_prewarm() = "cu_prewarm";
+    fn cu_cleanup_old() = "cu_cleanup_old";
+    fn cu_is_secure_desktop() -> i32 = "cu_is_secure_desktop";
+    fn cu_foreground_hwnd() -> i32 = "cu_foreground_hwnd";
+    fn cu_ui_epoch() -> u64 = "cu_ui_epoch";
+    fn cu_events_active() -> i32 = "cu_events_active";
+    fn cu_now_ms_ffi() -> i64 = "cu_now_ms_ffi";
+    fn cu_sleep_ms(ms: i32) = "cu_sleep_ms";
+
+    fn cu_result_len(slot: i32) -> i32 = "cu_result_len";
+    fn cu_result_copy(slot: i32, mut out: [u8]) -> i32 = "cu_result_copy";
+
+    fn cu_stdio_read_line(slot: i32) -> i32 = "cu_stdio_read_line";
+    fn cu_stdio_write_line(data: [u8]) = "cu_stdio_write_line";
+    fn cu_pool_start() -> i32 = "cu_pool_start";
+    fn cu_pool_submit(slot: i32) = "cu_pool_submit";
+    fn cu_pool_drain() = "cu_pool_drain";
+
+    fn cu_lock_op(args: [u8], slot: i32) -> i32 = "cu_lock_op";
+    fn cu_list_windows(filter: [u8], slot: i32) -> i32 = "cu_list_windows";
+    fn cu_window_action(args: [u8], slot: i32) -> i32 = "cu_window_action";
+    fn cu_screen_info(slot: i32) -> i32 = "cu_screen_info";
+    fn cu_active_window(slot: i32) -> i32 = "cu_active_window";
+    fn cu_clipboard_op(args: [u8], slot: i32) -> i32 = "cu_clipboard_op";
+    fn cu_hotkey(args: [u8], slot: i32) -> i32 = "cu_hotkey";
+    fn cu_upload_file(args: [u8], slot: i32) -> i32 = "cu_upload_file";
+    fn cu_login(args: [u8], slot: i32) -> i32 = "cu_login";
+    fn cu_wait_download(args: [u8], slot: i32) -> i32 = "cu_wait_download";
+    fn cu_shell(args: [u8], slot: i32) -> i32 = "cu_shell";
+
+    fn cu_screenshot(args: [u8], slot: i32) -> i32 = "cu_screenshot";
+    fn cu_uia_observe(args: [u8], slot: i32) -> i32 = "cu_uia_observe";
+    fn cu_uia_act(args: [u8], slot: i32) -> i32 = "cu_uia_act";
+    fn cu_uia_form_fill(args: [u8], slot: i32) -> i32 = "cu_uia_form_fill";
+    fn cu_uia_pass_barrier(args: [u8], slot: i32) -> i32 = "cu_uia_pass_barrier";
+    fn cu_uia_wait_stable(hwnd: i64, timeout_ms: i32, start_epoch: u64) -> i32 = "cu_uia_wait_stable";
+    fn cu_ocr_tool(args: [u8], slot: i32) -> i32 = "cu_ocr_tool";
+
+    fn cu_cdp_http_get(port: i32, path: [u8], slot: i32) -> i32 = "cu_cdp_http_get";
+    fn cu_cdp_ws_send(port: i32, ws_url: [u8], payload: [u8], timeout_ms: i32, slot: i32) -> i32 = "cu_cdp_ws_send";
+    fn cu_cdp_ws_call_port(port: i32, payload: [u8], timeout_ms: i32, slot: i32) -> i32 = "cu_cdp_ws_call_port";
+
+    fn cu_doctor(strict: i32, slot: i32) -> i32 = "cu_doctor";
+}
+
+/// Pulls UTF-8 text stored in native slot `slot`.
+pub fn pull(slot: i32) -> str needs { CuNative } {
+    let n = CuNative.cu_result_len(slot)
+    if n <= 0 {
+        return ""
+    }
+    let buf = std.Vec.filled(n.to_u64(), 0u8)
+    let sl = std.Vec.view_of_mut(mut buf)
+    let got = CuNative.cu_result_copy(slot, mut sl)
+    if got <= 0 {
+        return ""
+    }
+    std.text.from_utf8(buf) catch { std.Malformed { .. } => "" }
+}
+
+pub fn write_line(s: str) needs { CuNative } {
+    let b = std.bytes.of_str(s)
+    CuNative.cu_stdio_write_line(b.view_of())
+}
+
+pub fn read_line(slot: i32) -> Option<str> needs { CuNative } {
+    let n = CuNative.cu_stdio_read_line(slot)
+    if n < 0 {
+        return .None
+    }
+    if n == 0 {
+        return .Some("")
+    }
+    .Some(pull(slot))
+}

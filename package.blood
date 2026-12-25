@@ -1,0 +1,35 @@
+Package {
+    name: "cu"
+    version: "1.0.0"
+    entry: "cu.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["cu_*"]
+        windows: Link {
+            c_sources: ["native/cu_shim.c"]
+            c_flags: ["-O3"]
+            lib_dirs: ["native"]
+            libs: [
+                "cu_native",
+                "user32",
+                "gdi32",
+                "ole32",
+                "oleaut32",
+                "oleacc",
+                "uiautomationcore",
+                "windowscodecs",
+                "d3d11",
+                "dxgi",
+                "dwmapi",
+                "shcore",
+                "shell32",
+                "advapi32",
+                "kernel32",
+                "ws2_32",
+                "runtimeobject",
+                "psapi",
+                "propsys",
+                "uuid"
+            ]
+        }
+    } }
+}

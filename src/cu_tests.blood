@@ -1,0 +1,31 @@
+namespace cu.tests
+
+test "resolve_alias maps all 12 short tools and keeps legacy names" {
+    assert(cu.schema.resolve_alias("obs") == "computer_observe")
+    assert(cu.schema.resolve_alias("act") == "computer_act")
+    assert(cu.schema.resolve_alias("shot") == "computer_screenshot")
+    assert(cu.schema.resolve_alias("key") == "computer_hotkey")
+    assert(cu.schema.resolve_alias("win") == "computer_window_action")
+    assert(cu.schema.resolve_alias("form") == "computer_fill_form")
+    assert(cu.schema.resolve_alias("up") == "computer_upload_file")
+    assert(cu.schema.resolve_alias("login") == "computer_login")
+    assert(cu.schema.resolve_alias("unblock") == "computer_pass_barrier")
+    assert(cu.schema.resolve_alias("sh") == "computer_shell")
+    assert(cu.schema.resolve_alias("wait") == "computer_wait")
+    assert(cu.schema.resolve_alias("lock") == "computer_lock")
+    assert(cu.schema.resolve_alias("computer_observe") == "computer_observe")
+}
+
+test "security blocks password managers and allows normal windows" {
+    assert(cu.security.is_app_blocked("1Password - Vault"))
+    assert(cu.security.is_app_blocked("Bitwarden"))
+    assert(cu.security.is_app_blocked("KeePassXC"))
+    assert(!cu.security.is_app_blocked("Google Chrome"))
+    assert(!cu.security.is_app_blocked(""))
+}
+
+test "cdp_port_from_args handles bool and numeric ports" {
+    assert(cu.cdp.cdp_port_from_args("{}") == 0)
+    assert(cu.cdp.cdp_port_from_args("{\"cdp\":true}") == 9222)
+    assert(cu.cdp.cdp_port_from_args("{\"cdp\":9333}") == 9333)
+}

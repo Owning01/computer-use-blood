@@ -1,0 +1,141 @@
+namespace cu.cdp
+
+pub fn cdp_port_from_args(args_json: str) -> i32 {
+    if !args_json.contains("\"cdp\"") {
+        return 0
+    }
+    if args_json.contains("\"cdp\":true") || args_json.contains("\"cdp\": true") {
+        return 9222
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(args_json).view_of())
+    let p = try { c.field("cdp")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
+    if p > 0u64 && p <= 65535u64 {
+        return p.to_i32()
+    }
+    0
+}
+
+priv fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let bv = std.bytes.of_str(s)
+    let v = bv.view_of()
+    for i in 0..v.len() {
+        let c = v[i]
+        if c == 34u8 { b.push_str("\\\"") }
+        else if c == 92u8 { b.push_str("\\\\") }
+        else if c == 10u8 { b.push_str("\\n") }
+        else if c == 13u8 { b.push_str("\\r") }
+        else if c == 9u8 { b.push_str("\\t") }
+        else { b.push_byte(c) }
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn extract_str_field(json: str, key: str) -> str {
+    let pat = "\"$key\""
+    let start = json.find(pat) catch { NotFound { .. } => return "" }
+    let colon = json.find_from(":", start + pat.len()) catch { NotFound { .. } => return "" }
+    let p = colon + 1
+    while p < json.len() && (json.byte(p) == 32u8 || json.byte(p) == 9u8) {
+        p += 1
+    }
+    if p >= json.len() || json.byte(p) != 34u8 {
+        return ""
+    }
+    let i = p + 1
+    let b = std.bytes.Bytes.with_capacity(64)
+    while i < json.len() {
+        let c = json.byte(i)
+        if c == 92u8 && i + 1 < json.len() {
+            let n = json.byte(i + 1)
+            if n == 110u8 { b.push_byte(10u8) }
+            else if n == 114u8 { b.push_byte(13u8) }
+            else if n == 116u8 { b.push_byte(9u8) }
+            else { b.push_byte(n) }
+            i += 2
+            continue
+        }
+        if c == 34u8 {
+            break
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn call_cdp(port: i32, method: str, params_json: str, slot: i32) -> str needs { cu.ffi.CuNative } {
+    let req = "{\"id\":1,\"method\":\"$method\",\"params\":$params_json}"
+    let req_b = std.bytes.of_str(req)
+    let r = cu.ffi.CuNative.cu_cdp_ws_call_port(port, req_b.view_of(), 4000, slot)
+    if r == -2 {
+        return "{\"ok\":false,\"error\":\"cdp_no_page_target\"}"
+    }
+    if r <= 0 {
+        return "{\"ok\":false,\"error\":\"cdp_connect\"}"
+    }
+    cu.ffi.pull(slot)
+}
+
+pub fn observe(port: i32, slot: i32) -> str needs { cu.ffi.CuNative } {
+    let js = "(()=>{const els=[...document.querySelectorAll('a,button,input,select,textarea,[role=button],[contenteditable]')].slice(0,40);const lines=els.map((e,i)=>{const id=i+1;e.setAttribute('data-cu-id',String(id));const tag=e.tagName==='BUTTON'?'Btn':e.tagName==='INPUT'?'Input':e.tagName==='A'?'Link':e.tagName;const lbl=(e.innerText||e.value||e.placeholder||e.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim().slice(0,60);return id+':'+tag+':'+lbl;});return 'cdp=1 port='+$port+' n='+els.length+' title=\"'+document.title+'\"\\n'+lines.join('\\n');})()"
+    let esc_js = json_esc(js)
+    let params = "{\"expression\":\"$esc_js\",\"returnByValue\":true}"
+    let raw = call_cdp(port, "Runtime.evaluate", params, slot)
+    if raw.contains("\"ok\":false") {
+        return raw
+    }
+    let val = extract_str_field(raw, "value")
+    if val.is_empty() { raw } else { val }
+}
+
+pub fn act(port: i32, target: str, action: str, text: str, slot: i32) -> str needs { cu.ffi.CuNative } {
+    if action == "navigate" {
+        let esc_url = json_esc(text)
+        let params = "{\"url\":\"$esc_url\"}"
+        let _ = call_cdp(port, "Page.navigate", params, slot)
+        return "{\"ok\":true,\"action\":\"navigate\",\"url\":\"$esc_url\"}"
+    }
+    if action == "eval" {
+        let esc_js = json_esc(text)
+        let params = "{\"expression\":\"$esc_js\",\"returnByValue\":true}"
+        let raw = call_cdp(port, "Runtime.evaluate", params, slot)
+        if raw.contains("\"ok\":false") { return raw }
+        let val = extract_str_field(raw, "value")
+        let ev = json_esc(val)
+        return "{\"ok\":true,\"value\":\"$ev\"}"
+    }
+    let tid = if target.is_empty() { "1" } else { target }
+    if action == "type" || action == "set_value" {
+        let esc_txt = json_esc(text)
+        let js = "(()=>{const e=document.querySelector('[data-cu-id=\"$tid\"]');if(!e)return false;e.focus();e.value=\"$esc_txt\";e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;})()"
+        let esc_js = json_esc(js)
+        let params = "{\"expression\":\"$esc_js\",\"returnByValue\":true}"
+        let raw = call_cdp(port, "Runtime.evaluate", params, slot)
+        if raw.contains("\"value\":true") {
+            return "{\"ok\":true,\"action\":\"type\",\"target\":\"$tid\"}"
+        }
+        return "{\"ok\":false,\"error\":\"cdp_target_not_found\",\"target\":\"$tid\"}"
+    }
+    let js = "(()=>{const e=document.querySelector('[data-cu-id=\"$tid\"]');if(!e)return false;e.click();return true;})()"
+    let esc_js = json_esc(js)
+    let params = "{\"expression\":\"$esc_js\",\"returnByValue\":true}"
+    let raw = call_cdp(port, "Runtime.evaluate", params, slot)
+    if raw.contains("\"value\":true") {
+        return "{\"ok\":true,\"action\":\"click\",\"target\":\"$tid\"}"
+    }
+    "{\"ok\":false,\"error\":\"cdp_target_not_found\",\"target\":\"$tid\"}"
+}
+
+pub fn screenshot(port: i32, quality: i32, slot: i32) -> str needs { cu.ffi.CuNative } {
+    let q = if quality >= 10 && quality <= 95 { quality } else { 70 }
+    let raw = call_cdp(port, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":$q}", slot)
+    if raw.contains("\"ok\":false") {
+        return raw
+    }
+    let b64 = extract_str_field(raw, "data")
+    if b64.is_empty() {
+        return "{\"ok\":false,\"error\":\"cdp_shot_empty\"}"
+    }
+    "\u{1}IMG\u{1}image/jpeg\u{1}$b64\u{1}{\"ok\":true,\"capture_method\":\"cdp\"}"
+}

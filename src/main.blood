@@ -1,0 +1,358 @@
+namespace cu
+
+priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    for i in 0..v.len() {
+        let c = v[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn mcp_reply(id_raw: str, payload: str, is_err: bool) -> str {
+    // Check internal image sentinel: \x01IMG\x01<mime>\x01<base64>\x01<meta_text>
+    if payload.len() > 6 && payload.byte(0) == 1u8 && payload.starts_with("\u{1}IMG\u{1}") {
+        let s1 = 5u64
+        let p2 = payload.find_from("\u{1}", s1) catch { NotFound { .. } => 0u64 }
+        let p3 = if p2 > 0u64 { payload.find_from("\u{1}", p2 + 1) catch { NotFound { .. } => 0u64 } } else { 0u64 }
+        if p2 > s1 && p3 > p2 {
+            let mime = payload[s1..p2].clone()
+            let b64 = payload[p2 + 1..p3].clone()
+            let meta = if p3 + 1 < payload.len() { payload[p3 + 1..payload.len()].clone() } else { "" }
+            let b = std.bytes.Bytes.with_capacity(b64.len() + meta.len() + 256)
+            b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            b.push_str(id_raw)
+            b.push_str(",\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"")
+            b.push_str(b64)
+            b.push_str("\",\"mimeType\":\"")
+            b.push_str(mime)
+            b.push_str("\"},{\"type\":\"text\",\"text\":\"")
+            json_escape_into(mut b, meta)
+            b.push_str("\"}],\"isError\":")
+            b.push_str(if is_err { "true" } else { "false" })
+            b.push_str("}}")
+            return b.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode\"}}" }
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 128)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    json_escape_into(mut b, payload)
+    b.push_str("\"}],\"isError\":")
+    b.push_str(if is_err { "true" } else { "false" })
+    b.push_str("}}")
+    b.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode\"}}" }
+}
+
+priv fn extract_id_raw(line: str) -> str {
+    let idx = line.find("\"id\"") catch { NotFound { .. } => return "null" }
+    let col = line.find_from(":", idx + 4) catch { NotFound { .. } => return "null" }
+    let p = col + 1
+    while p < line.len() && (line.byte(p) == 32u8 || line.byte(p) == 9u8) {
+        p += 1
+    }
+    if p >= line.len() {
+        return "null"
+    }
+    let ch = line.byte(p)
+    if ch == 34u8 {
+        let q2 = line.find_from("\"", p + 1) catch { NotFound { .. } => return "null" }
+        return line[p..q2 + 1].clone()
+    }
+    let end = p
+    while end < line.len() {
+        let ec = line.byte(end)
+        if ec == 44u8 || ec == 125u8 || ec == 32u8 || ec == 9u8 || ec == 13u8 || ec == 10u8 {
+            break
+        }
+        end += 1
+    }
+    if end > p {
+        line[p..end].clone()
+    } else {
+        "null"
+    }
+}
+
+priv fn json_field_str(json: str, key: str) -> str {
+    let pat = "\"$key\""
+    let idx = json.find(pat) catch { NotFound { .. } => return "" }
+    let col = json.find_from(":", idx + pat.len()) catch { NotFound { .. } => return "" }
+    let p = col + 1
+    while p < json.len() && (json.byte(p) == 32u8 || json.byte(p) == 9u8) {
+        p += 1
+    }
+    if p >= json.len() || json.byte(p) != 34u8 {
+        return ""
+    }
+    let q2 = json.find_from("\"", p + 1) catch { NotFound { .. } => return "" }
+    json[p + 1..q2].clone()
+}
+
+priv fn json_field_u64_str(json: str, key: str) -> str {
+    let pat = "\"$key\""
+    let idx = json.find(pat) catch { NotFound { .. } => return "" }
+    let col = json.find_from(":", idx + pat.len()) catch { NotFound { .. } => return "" }
+    let p = col + 1
+    while p < json.len() && (json.byte(p) == 32u8 || json.byte(p) == 9u8) {
+        p += 1
+    }
+    if p >= json.len() { return "" }
+    if json.byte(p) == 34u8 {
+        let q2 = json.find_from("\"", p + 1) catch { NotFound { .. } => return "" }
+        return json[p + 1..q2].clone()
+    }
+    let end = p
+    while end < json.len() {
+        let c = json.byte(end)
+        if c >= 48u8 && c <= 57u8 { end += 1 } else { break }
+    }
+    if end > p { json[p..end].clone() } else { "" }
+}
+
+priv fn extract_arguments_json(line: str) -> str {
+    let key = "\"arguments\""
+    let idx = line.find(key) catch { NotFound { .. } => return "{}" }
+    let col = line.find_from(":", idx + key.len()) catch { NotFound { .. } => return "{}" }
+    let p = col + 1
+    while p < line.len() && (line.byte(p) == 32u8 || line.byte(p) == 9u8) {
+        p += 1
+    }
+    if p >= line.len() || line.byte(p) != 123u8 {
+        return "{}"
+    }
+    let depth: i32 = 0
+    let in_str = false
+    let esc = false
+    for i in p..line.len() {
+        let c = line.byte(i)
+        if esc {
+            esc = false
+            continue
+        }
+        if in_str {
+            if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+            continue
+        }
+        if c == 34u8 { in_str = true }
+        else if c == 123u8 { depth += 1 }
+        else if c == 125u8 {
+            depth -= 1
+            if depth == 0 {
+                return line[p..i + 1].clone()
+            }
+        }
+    }
+    "{}"
+}
+
+priv fn dispatch_tool(canonical: str, args_json: str, slot: i32) -> (str, bool) needs { cu.ffi.CuNative } {
+    let target_win = json_field_str(args_json, "target_window")
+    if target_win.is_empty() {
+        target_win = json_field_str(args_json, "win")
+    }
+    if !target_win.is_empty() && cu.security.is_app_blocked(target_win) {
+        return (cu.security.app_blocked_json(target_win), true)
+    }
+
+    let cdp_port = cu.cdp.cdp_port_from_args(args_json)
+    let ab = std.bytes.of_str(args_json)
+    let av = ab.view_of()
+
+    // Automatic Kernel SHM LockGuard for mutating desktop/window operations
+    let lock_needed = cu.security.needs_lock(canonical, args_json)
+    let lock_scope = "desktop"
+    if lock_needed {
+        let acq_b = std.bytes.of_str("{\"action\":\"acquire\",\"scope\":\"desktop\",\"wait_ms\":1500,\"tool\":\"$canonical\"}")
+        let _ = cu.ffi.CuNative.cu_lock_op(acq_b.view_of(), slot)
+        let acq_res = cu.ffi.pull(slot)
+        if acq_res.contains("\"ok\":false") {
+            return (acq_res, true)
+        }
+    }
+    defer {
+        if lock_needed {
+            let rel_b = std.bytes.of_str("{\"action\":\"release\",\"scope\":\"$lock_scope\"}")
+            let _ = cu.ffi.CuNative.cu_lock_op(rel_b.view_of(), slot)
+        }
+    }
+
+    let res = match canonical {
+        "computer_observe" => {
+            if cdp_port > 0 { cu.cdp.observe(cdp_port, slot) }
+            else { let _ = cu.ffi.CuNative.cu_uia_observe(av, slot); cu.ffi.pull(slot) }
+        }
+        "computer_act" => {
+            if cdp_port > 0 {
+                let t = json_field_u64_str(args_json, "t")
+                if t.is_empty() { t = json_field_str(args_json, "target") }
+                let a = json_field_str(args_json, "a")
+                if a.is_empty() { a = json_field_str(args_json, "action") }
+                let txt = json_field_str(args_json, "txt")
+                if txt.is_empty() { txt = json_field_str(args_json, "text") }
+                cu.cdp.act(cdp_port, t, a, txt, slot)
+            } else {
+                let _ = cu.ffi.CuNative.cu_uia_act(av, slot)
+                cu.ffi.pull(slot)
+            }
+        }
+        "computer_screenshot" => {
+            if cdp_port > 0 {
+                let qs = json_field_u64_str(args_json, "q")
+                let q = std.num.parse_i64(qs) catch { std.Malformed { .. } => 70, std.Overflow { .. } => 70 }
+                cu.cdp.screenshot(cdp_port, q.to_i32(), slot)
+            } else {
+                let _ = cu.ffi.CuNative.cu_screenshot(av, slot)
+                cu.ffi.pull(slot)
+            }
+        }
+        "computer_window_action" => { let _ = cu.ffi.CuNative.cu_window_action(av, slot); cu.ffi.pull(slot) }
+        "computer_list_windows" => {
+            let f = std.bytes.of_str(target_win)
+            let _ = cu.ffi.CuNative.cu_list_windows(f.view_of(), slot)
+            cu.ffi.pull(slot)
+        }
+        "computer_active_window" => { let _ = cu.ffi.CuNative.cu_active_window(slot); cu.ffi.pull(slot) }
+        "computer_screen_info" => { let _ = cu.ffi.CuNative.cu_screen_info(slot); cu.ffi.pull(slot) }
+        "computer_clipboard" => { let _ = cu.ffi.CuNative.cu_clipboard_op(av, slot); cu.ffi.pull(slot) }
+        "computer_hotkey" => { let _ = cu.ffi.CuNative.cu_hotkey(av, slot); cu.ffi.pull(slot) }
+        "computer_upload_file" => { let _ = cu.ffi.CuNative.cu_upload_file(av, slot); cu.ffi.pull(slot) }
+        "computer_login" => { let _ = cu.ffi.CuNative.cu_login(av, slot); cu.ffi.pull(slot) }
+        "computer_pass_barrier" => { let _ = cu.ffi.CuNative.cu_uia_pass_barrier(av, slot); cu.ffi.pull(slot) }
+        "computer_fill_form" => { let _ = cu.ffi.CuNative.cu_uia_form_fill(av, slot); cu.ffi.pull(slot) }
+        "computer_shell" => { let _ = cu.ffi.CuNative.cu_shell(av, slot); cu.ffi.pull(slot) }
+        "computer_lock" => { let _ = cu.ffi.CuNative.cu_lock_op(av, slot); cu.ffi.pull(slot) }
+        "computer_ocr" => { let _ = cu.ffi.CuNative.cu_ocr_tool(av, slot); cu.ffi.pull(slot) }
+        "computer_wait" => {
+            let cond = json_field_str(args_json, "cond")
+            if cond.is_empty() { cond = json_field_str(args_json, "condition") }
+            if cond == "download" {
+                let _ = cu.ffi.CuNative.cu_wait_download(av, slot)
+                cu.ffi.pull(slot)
+            } else if cond == "stable" {
+                let ep = cu.ffi.CuNative.cu_ui_epoch()
+                let _ = cu.ffi.CuNative.cu_uia_wait_stable(0, 1500, ep)
+                "{\"ok\":true,\"condition\":\"stable\"}"
+            } else {
+                let ms_s = json_field_u64_str(args_json, "ms")
+                let ms = std.num.parse_i64(ms_s) catch { std.Malformed { .. } => 200, std.Overflow { .. } => 200 }
+                if ms > 0 && ms <= 30000 { cu.ffi.CuNative.cu_sleep_ms(ms.to_i32()) }
+                else { cu.ffi.CuNative.cu_sleep_ms(100) }
+                "{\"ok\":true,\"condition\":\"time\"}"
+            }
+        }
+        _ => "{\"ok\":false,\"error\":\"unknown_tool\"}"
+    }
+    let is_err = res.contains("\"ok\":false")
+    (res, is_err)
+}
+
+@export("cu_blood_dispatch_slot")
+pub fn cu_blood_dispatch_slot(slot: i32) {
+    provide { cu.ffi.CuNative } {
+        let line = cu.ffi.pull(slot)
+        let id_raw = extract_id_raw(line)
+        let raw_name = json_field_str(line, "name")
+        let canonical = cu.schema.resolve_alias(raw_name)
+        let args_json = extract_arguments_json(line)
+        let (text, is_err) = dispatch_tool(canonical, args_json, slot)
+        cu.ffi.write_line(mcp_reply(id_raw, text, is_err))
+    }
+}
+
+priv fn handle_line(line: str, slot: i32) needs { cu.ffi.CuNative } {
+    if line.trim().is_empty() {
+        return
+    }
+    let method = json_field_str(line, "method")
+    let id_raw = extract_id_raw(line)
+
+    if method == "initialize" {
+        let pv = json_field_str(line, "protocolVersion")
+        if pv.is_empty() { pv = "2024-11-05" }
+        let resp = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"protocolVersion\":\"$pv\",\"capabilities\":{\"tools\":{},\"tasks\":{\"list\":{},\"cancel\":{},\"requests\":{\"tools\":{\"call\":{}}}}},\"serverInfo\":{\"name\":\"computer-use-blood\",\"version\":\"1.0.0\"}}}"
+        cu.ffi.write_line(resp)
+        // Defer prewarm + pool start until AFTER initialize response is flushed (ultra-fast startup!)
+        cu.ffi.CuNative.cu_prewarm()
+        let _ = cu.ffi.CuNative.cu_pool_start()
+        return
+    }
+    if method == "tools/list" {
+        let tjson = cu.schema.tools_list_json()
+        let resp = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"tools\":$tjson}}"
+        cu.ffi.write_line(resp)
+        return
+    }
+    if method == "tools/call" {
+        cu.ffi.CuNative.cu_prewarm()
+        let _ = cu.ffi.CuNative.cu_pool_start()
+        // Dispatch concurrently on persistent 8-thread Win32 worker pool!
+        cu.ffi.CuNative.cu_pool_submit(slot)
+        return
+    }
+    if method == "ping" {
+        cu.ffi.write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
+        return
+    }
+    if method == "tasks/list" {
+        cu.ffi.write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"tasks\":[]}}")
+        return
+    }
+    if method == "resources/list" {
+        cu.ffi.write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"resources\":[]}}")
+        return
+    }
+    if method == "prompts/list" {
+        cu.ffi.write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"prompts\":[]}}")
+        return
+    }
+    if id_raw != "null" {
+        cu.ffi.write_line("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32601,\"message\":\"method not supported\"}}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cu.ffi.CuNative } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            let flag = args[0]
+            if flag == "--version" || flag == "-V" {
+                cu.ffi.write_line("computer-use-blood 1.0.0")
+                return 0u8
+            }
+            if flag == "--help" || flag == "-h" {
+                cu.ffi.write_line("computer-use-blood 1.0.0 — MCP server in Blood 0.0.23 + SIMD/Win32/COM/WinRT native engine.")
+                return 0u8
+            }
+            if flag == "--doctor" {
+                let strict: i32 = if args.len() > 1 && args[1] == "--strict" { 1 } else { 0 }
+                let rc = cu.ffi.CuNative.cu_doctor(strict, 0)
+                let body = cu.ffi.pull(0)
+                cu.ffi.write_line(body)
+                return if rc >= 0 { 0u8 } else { 1u8 }
+            }
+        }
+
+        loop (slot: i32 = 0) {
+            let .Some(line) = cu.ffi.read_line(slot) else { break }
+            handle_line(line, slot)
+            continue((slot + 1) % 64)
+        }
+        cu.ffi.CuNative.cu_pool_drain()
+    }
+    0u8
+}

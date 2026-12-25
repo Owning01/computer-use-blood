@@ -1,0 +1,21 @@
+# Build outputs
+/bin/
+/build/
+/.blood/
+native/*.obj
+native/*.lib
+*.exe
+*.pdb
+*.old.*
+*.new.*
+
+# Screenshots / temp
+*.jpg
+*.jpeg
+*.png
+*.profdata
+*.profraw
+
+# OS / editor
+.DS_Store
+Thumbs.db

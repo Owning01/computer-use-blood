@@ -1,0 +1,46 @@
+namespace cu.security
+
+pub fn is_app_blocked(target: str) -> bool {
+    if target.is_empty() {
+        return false
+    }
+    let lower = target.lower()
+    lower.contains("1password") ||
+    lower.contains("bitwarden") ||
+    lower.contains("dashlane") ||
+    lower.contains("lastpass") ||
+    lower.contains("nordpass") ||
+    lower.contains("proton pass") ||
+    lower.contains("keepass")
+}
+
+pub fn app_blocked_json(target: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":false,\"error\":\"app_blocked\",\"message\":\"Interaccion con el gestor de contrasenas bloqueada por seguridad: ")
+    for i in 0..target.len() {
+        let ch = target.byte(i)
+        if ch == 34u8 || ch == 92u8 {
+            b.push_byte(32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_str("\",\"nextSteps\":[\"Password managers are permanently blocked for security.\"]}")
+    b.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"app_blocked\"}" }
+}
+
+pub fn needs_lock(canonical: str, args_json: str) -> bool {
+    match canonical {
+        "computer_shell" => false
+        "computer_lock" => false
+        "computer_list_windows" => false
+        "computer_active_window" => false
+        "computer_screen_info" => false
+        "computer_clipboard" => false
+        "computer_ocr" => false
+        "computer_screenshot" => false
+        "computer_window_action" => !args_json.contains("\"list\"")
+        "computer_observe" => false
+        _ => !args_json.contains("\"cdp\"")
+    }
+}
